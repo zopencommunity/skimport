@@ -1,0 +1,969 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 0d3672d..7d62ec4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -22,7 +22,7 @@ required-features = ["cli"]
+ 
+ [features]
+ # Default is destined to the CLI, not to library usage.
+-default = ["cli", "frizbee", "image", "listen"]
++default = ["cli", "frizbee"]
+ # Everything needed to use skim as a cli (argument parsing, shell integrations...). This should not be needed for most libraries.
+ cli = ["dep:clap", "dep:clap_complete", "dep:clap_complete_nushell", "dep:shlex", "dep:env_logger", "dep:clap_mangen"]
+ # Include frizbee as a matching algorithm
+@@ -35,10 +35,24 @@ listen = ["dep:interprocess", "dep:ron", "dep:serde"]
+ gungraun = ["dep:gungraun"]
+ 
+ [profile.release]
+-lto = true
+-codegen-units = 1
++lto = false
++codegen-units = 16
+ opt-level = 2
+-strip = true
++strip = false
++
++# --- z/OS cross-compilation (zopen skimport) ---
++# tokio requires mio/epoll which z/OS does not have -> the async event loop
++# is rewritten synchronously. No PTY API for Rust on z/OS -> plain preview.
++# libc/crossterm/tempfile come from the z/OS crate overlays on the LoP
++# build machine (~/rust_overlays).
++[patch.crates-io]
++libc = { path = "/home/Harithamma-D/rust_overlays/libc-zos" }
++crossterm = { path = "/home/Harithamma-D/rust_overlays/crossterm-zos" }
++tempfile = { path = "/home/Harithamma-D/rust_overlays/tempfile-zos" }
++time = { path = "/home/Harithamma-D/rust_overlays/time-zos" }
++frizbee = { path = "/home/Harithamma-D/rust_overlays/frizbee-zos" }
++ratatui-core = { path = "/home/Harithamma-D/rust_overlays/ratatui-core-zos" }
++ratatui-widgets = { path = "/home/Harithamma-D/rust_overlays/ratatui-widgets-zos" }
+ 
+ # Kept for compatibility
+ [profile.dist]
+@@ -75,7 +89,7 @@ clap_complete_nushell = { version = "4.6.0", optional = true }
+ clap_mangen = { version = "0.3.0", optional = true }
+ eyre = "0.6.12"
+ # Crossterm's version is selected by ratatui
+-crossterm = { version = ">=0.0.0", features = ["event-stream", "use-dev-tty", "libc"] }
++crossterm = { version = ">=0.0.0" }
+ derive_builder = "0.20.2"
+ derive_more = { version = "2.1.1", features = ["debug", "eq"] }
+ env_logger = { version = "0.11.10", optional = true, features = ["humantime"] }
+@@ -86,11 +100,10 @@ image = { version = "0.25.10", optional = true, default-features = false, featur
+ indexmap = "2.13.1"
+ interprocess = { version = "2.4.2", features = ["tokio"], optional = true }
+ kanal = "0.1.1"
++crossbeam-channel = "0.5.15"
++libc = "0.2"
+ log = "0.4.31"
+ memchr = "2.8.1"
+-mimalloc = { version = "0.1.48", features = ["v3"] }
+-nix = { version = "0.31.3", features = ["fs", "poll", "signal"] }
+-portable-pty = "0.9.0"
+ ratatui = "0.30.2"
+ ratatui-image = { version = "11.0.4", features = ["crossterm"], default-features = false, optional = true }
+ regex = "1.12.3"
+@@ -102,8 +115,6 @@ shlex = { version = "2.0.1", optional = true }
+ tempfile = "3.27.0"
+ thiserror = "2.0.18"
+ thread_local = "1.1.9"
+-tokio = { version = "1.52.3", features = ["macros", "net", "rt-multi-thread", "sync", "time", "tokio-macros"] }
+-tokio-util = "0.7.18"
+ unicode-display-width = "0.3.0"
+ unicode-normalization = "0.1.25"
+ which = "8.0.2"
+diff --git a/src/item.rs b/src/item.rs
+index d403dd8..4f54300 100644
+--- a/src/item.rs
++++ b/src/item.rs
+@@ -16,7 +16,16 @@ use clap::builder::PossibleValue;
+ 
+ use crate::spinlock::{SpinLock, SpinLockGuard};
+ use crate::{MatchRange, Rank, SkimItem};
+-use tokio::sync::Notify;
++// z/OS: tokio is unavailable; the item-available wake-up was only a
++// latency optimization on top of the 10ms matcher tick, so a no-op stub
++// preserves the API surface used by the (synchronous) event loop.
++struct Notify;
++impl Notify {
++    fn new() -> Self {
++        Notify
++    }
++    fn notify_one(&self) {}
++}
+ 
+ //------------------------------------------------------------------------------
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index 73be7e8..59be485 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -20,13 +20,18 @@
+ //!     ).unwrap();
+ //! ```
+ #![cfg_attr(coverage, feature(coverage_attribute))]
++// z/OS: rustc 1.86-nightly needs these gates for 2024-edition idioms used
++// by skim and its dependency graph
++#![feature(let_chains)]
++#![feature(if_let_guard)]
++#![feature(inline_const_pat)]
++#![feature(anonymous_pipe)]
++#![feature(integer_sign_cast)]
++#![feature(round_char_boundary)]
+ 
+ #[macro_use]
+ extern crate log;
+ 
+-#[global_allocator]
+-static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+-
+ use std::any::Any;
+ use std::borrow::Cow;
+ use std::fmt::Display;
+diff --git a/src/popup/mod.rs b/src/popup/mod.rs
+index 8a09b6b..61f78d8 100644
+--- a/src/popup/mod.rs
++++ b/src/popup/mod.rs
+@@ -15,8 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::thread;
+ 
+ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+-use nix::sys::stat::Mode;
+-use nix::unistd::mkfifo;
++
+ 
+ use crate::item::{MatchedItem, RankBuilder};
+ use crate::tui::Event;
+@@ -115,8 +114,12 @@ pub fn run_with(opts: &SkimOptions) -> Option<SkimOutput> {
+         let stdin_path_str = tmp_stdin
+             .to_str()
+             .unwrap_or_else(|| panic!("Failed to convert stdin path to string"));
+-        mkfifo(stdin_path_str, Mode::S_IRUSR | Mode::S_IWUSR)
+-            .unwrap_or_else(|e| panic!("Failed to create fifo {}: {}", tmp_stdin.display(), e));
++        // z/OS: libc mkfifo via the libc-zos overlay
++        let cpath = std::ffi::CString::new(stdin_path_str)
++            .unwrap_or_else(|e| panic!("Failed to convert stdin path: {e}"));
++        if unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) } != 0 {
++            panic!("Failed to create fifo {}: {}", tmp_stdin.display(), std::io::Error::last_os_error());
++        }
+ 
+         let tmp_stdin_clone = tmp_stdin.clone();
+         let stop_flag = Arc::clone(&stop_reading);
+@@ -235,7 +238,7 @@ pub fn run_with(opts: &SkimOptions) -> Option<SkimOutput> {
+     let mut stdout_bytes = std::fs::read_to_string(tmp_stdout).unwrap_or_default();
+     stdout_bytes.pop();
+     let mut stdout = stdout_bytes.split(output_ending);
+-    let _ = std::fs::remove_dir_all(temp_dir);
++    let _ = std::fs::remove_dir_all(temp_dir.path());
+ 
+     debug!("popup stdout: {stdout:?}");
+ 
+diff --git a/src/skim.rs b/src/skim.rs
+index 09a4159..9c9f60f 100644
+--- a/src/skim.rs
++++ b/src/skim.rs
+@@ -7,9 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+ use eyre::{self, OptionExt, Result};
+ #[cfg(feature = "image")]
+ use ratatui_image::picker::Picker;
+-use tokio::runtime::Handle;
+-use tokio::select;
+-use tokio::task::block_in_place;
++
+ 
+ use crate::binds::SkimEvent;
+ use crate::reader::{Reader, ReaderControl};
+@@ -22,7 +20,6 @@ use crate::{SkimItem, SkimItemReceiver, SkimItemSender, SkimOptions, SkimOutput}
+ /// Stream type yielded by the IPC listener. With the `listen` feature disabled the
+ /// listener branch can never fire, so its payload type is uninhabited.
+ #[cfg(feature = "listen")]
+-type RemoteStream = interprocess::local_socket::tokio::Stream;
+ #[cfg(not(feature = "listen"))]
+ type RemoteStream = std::convert::Infallible;
+ 
+@@ -58,9 +55,6 @@ where
+     reader_done: bool,
+     initial_cmd: String,
+     reader_control: Option<ReaderControl>,
+-    matcher_interval: Option<tokio::time::Interval>,
+-    #[cfg(feature = "listen")]
+-    listener: Option<interprocess::local_socket::tokio::Listener>,
+     final_event: Event,
+     final_key: KeyEvent,
+     /// Whether the `start` event has already been fired (fired exactly once).
+@@ -96,18 +90,8 @@ impl Skim {
+ 
+         if skim.should_enter() {
+             skim.init_tui()?;
+-            let task = async {
+-                skim.enter().await?;
+-                skim.run().await?;
+-                eyre::Ok(())
+-            };
+-
+-            if let Ok(handle) = Handle::try_current() {
+-                block_in_place(|| handle.block_on(task))?;
+-            } else {
+-                let rt = tokio::runtime::Runtime::new()?;
+-                rt.block_on(task)?;
+-            }
++            skim.enter()?;
++            skim.run()?;
+         } else {
+             // We didn't enter
+             skim.final_event = Event::Action(Action::Accept(None));
+@@ -225,7 +209,6 @@ where
+             initial_cmd,
+             tui: None,
+             reader_control: None,
+-            matcher_interval: None,
+             #[cfg(feature = "listen")]
+             listener: None,
+             final_event: Event::Quit,
+@@ -322,7 +305,6 @@ where
+             // interval immediately rather than waiting for the next tick.
+             if self.app.matcher_control.stopped() && self.app.item_pool.num_not_taken() == 0 {
+                 trace!("matcher interval stopped in check_reader: all items consumed");
+-                self.matcher_interval = None;
+             }
+             true
+         } else {
+@@ -412,7 +394,7 @@ where
+     /// # Panics
+     ///
+     /// Panics if `init_tui` has not been called before this method.
+-    pub fn event_sender(&self) -> tokio::sync::mpsc::Sender<Event> {
++    pub fn event_sender(&self) -> crossbeam_channel::Sender<Event> {
+         self.tui
+             .as_ref()
+             .expect("TUI needs to be initialized using Skim::init_tui before getting the event sender")
+@@ -435,7 +417,7 @@ where
+     /// This will call `init_listener`, which requires a tokio runtime
+     /// Though it is not technically async code, this is a good hint.
+     #[allow(clippy::unused_async, unknown_lints, clippy::unused_async_trait_impl)]
+-    pub async fn enter(&mut self) -> Result<()> {
++    pub fn enter(&mut self) -> Result<()> {
+         debug!("Entering TUI");
+         let tui = self
+             .tui
+@@ -687,25 +669,23 @@ where
+     ///     // do your own work between ticks
+     /// }
+     /// ```
+-    pub async fn tick(&mut self) -> Result<bool> {
+-        // Retry the one-shot `start` event until the (bounded) event channel
+-        // accepts it. `start()`/`enter()` fire it eagerly, but if the channel was
+-        // momentarily full there, this guarantees it is not lost. Idempotent: the
+-        // `start_fired` guard makes every call after the first a no-op.
++    pub fn tick(&mut self) -> Result<bool> {
+         self.fire_start_event();
+-        let matcher_interval = &mut self.matcher_interval;
+-        let items_available = self.app.item_pool.items_available.clone();
+-        select! {
+-            event = self.tui.as_mut().expect("TUI should be initialized before the event loop can start").next() => {
+-                let evt = event.ok_or_eyre("Could not acquire next event")?;
+-
++        let timeout = Duration::from_millis(10);
++        let event = self
++            .tui
++            .as_mut()
++            .expect("TUI should be initialized before the event loop can start")
++            .event_rx
++            .recv_timeout(timeout);
++        match event {
++            Ok(evt) => {
+                 if let Event::Key(k) = &evt {
+-                  self.final_key.clone_from(k);
++                    self.final_key.clone_from(k);
+                 } else {
+-                  self.final_event = evt.clone();
++                    self.final_event = evt.clone();
+                 }
+ 
+-
+                 // Handle reload event separately
+                 if let Event::Reload(new_cmd) = &evt {
+                     self.handle_reload(&new_cmd.clone());
+@@ -720,76 +700,17 @@ where
+                 // Check reader status and update
+                 self.check_reader();
+             }
+-            () = async {
+-                match matcher_interval {
+-                    Some(interval) => { interval.tick().await; },
+-                    None => std::future::pending::<()>().await,
++            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
++                // 10ms matcher pacing tick (was tokio interval + Notify).
++                if self.app.pending_matcher_restart {
++                    self.app.restart_matcher(true);
++                } else {
++                    self.app.restart_matcher(false);
+                 }
+-            } => {
+-              // Check for a pending debounced restart (e.g. the user typed
+-              // while a match-all was running).  Checking here (every 10ms)
+-              // rather than only on the heartbeat (83ms) eliminates most of
+-              // the latency between query change and matcher restart.
+-              if self.app.pending_matcher_restart {
+-                  self.app.restart_matcher(true);
+-              } else {
+-                  self.app.restart_matcher(false);
+-              }
+-              // Check if the matcher (or reader) has set the render flag and
+-              // flush a render event immediately instead of waiting for the
+-              // next heartbeat tick.  This can shave up to ~80ms of latency
+-              // when the heartbeat runs at 12 Hz.
+-              self.try_flush_render();
+-              // Once the reader has finished and the matcher has consumed all
+-              // items, stop the periodic interval — it can only produce empty
+-              // ticks from this point.  The `items_available` Notify branch
+-              // still handles the (rare) case of late-arriving items.
+-              if self.reader_done
+-                  && self.app.matcher_control.stopped()
+-                  && self.app.item_pool.num_not_taken() == 0
+-              {
+-                  trace!("matcher interval stopped: reader done, matcher idle, no pending items");
+-                  self.matcher_interval = None;
+-              }
+-            }
+-            // Wake immediately when new items arrive in the pool so the matcher
+-            // can pick them up without waiting for the next periodic interval.
+-            () = items_available.notified() => {
+-                self.app.restart_matcher(false);
+                 self.try_flush_render();
+             }
+-            // IPC listener branch. `tokio::select!` does not allow `#[cfg]` on a
+-            // branch, so the branch stays but its body is gated: with the `listen`
+-            // feature off the future is a never-resolving `pending()` and the handler
+-            // is unreachable (`RemoteStream` is uninhabited).
+-            Ok(stream) = async {
+-                #[cfg(feature = "listen")]
+-                if let Some(l) = self.listener.as_ref() {
+-                    return interprocess::local_socket::traits::tokio::Listener::accept(l).await;
+-                }
+-                std::future::pending::<std::io::Result<RemoteStream>>().await
+-            } => {
+-                #[cfg(feature = "listen")]
+-                {
+-                    debug!("Listener accepted a connection");
+-                    let event_tx_clone_ipc = self.tui.as_ref().expect("TUI should be initialized before listening").event_tx.clone();
+-                    tokio::spawn(async move {
+-                        use tokio::io::AsyncBufReadExt;
+-                        let reader = tokio::io::BufReader::new(stream);
+-                        let mut lines = reader.lines();
+-                        while let Ok(Some(line)) = lines.next_line().await {
+-                            debug!("listener: got {line}");
+-                            if let Ok(act) = ron::from_str::<Action>(&line) {
+-                                debug!("listener: parsed into action {act:?}");
+-                                if let Err(e) = event_tx_clone_ipc.try_send(Event::Action(act)) {
+-                                    warn!("listener: failed to send action to backend: {e:?}");
+-                                }
+-                            }
+-                        }
+-                    });
+-                }
+-                #[cfg(not(feature = "listen"))]
+-                match stream {}
++            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
++                eyre::bail!("Could not acquire next event");
+             }
+         }
+ 
+@@ -805,11 +726,10 @@ where
+     /// # Errors
+     ///
+     /// Returns an error if any tick in the event loop fails.
+-    pub async fn run(&mut self) -> Result<()> {
+-        self.matcher_interval = Some(tokio::time::interval(Duration::from_millis(10)));
++    pub fn run(&mut self) -> Result<()> {
+         trace!("Starting event loop");
+         loop {
+-            if self.tick().await? {
++            if self.tick()? {
+                 break Ok(());
+             }
+         }
+@@ -839,18 +759,16 @@ where
+     ///     }
+     /// }).await?;
+     /// ```
+-    pub async fn run_until<F: Future + 'static>(mut self, user_task: F) -> Result<SkimOutput> {
+-        let local = tokio::task::LocalSet::new();
+-        local
+-            .run_until(async {
+-                let handle = tokio::task::spawn_local(async move {
+-                    self.run().await?;
+-                    Ok(self.output())
+-                });
+-                tokio::task::spawn_local(user_task);
+-                handle.await?
+-            })
+-            .await
++    pub fn run_until<F: Future + Send + 'static>(mut self, user_task: F) -> Result<SkimOutput> {
++        // z/OS: no tokio runtime; drive the user future on a std thread
++        // with the futures crate executor and run the event loop (which
++        // holds non-Send Rc state) on the main thread.
++        let handle = std::thread::spawn(move || {
++            futures::executor::block_on(user_task);
++        });
++        self.run()?;
++        let _ = handle.join();
++        Ok(self.output())
+     }
+ }
+ 
+diff --git a/src/tui/actions.rs b/src/tui/actions.rs
+index 47d3326..4dedb66 100644
+--- a/src/tui/actions.rs
++++ b/src/tui/actions.rs
+@@ -111,7 +111,7 @@ impl ActionCallback {
+         // tokio context.  `block_in_place` moves the current thread out of the
+         // async worker pool temporarily so we can block on the future without
+         // starving the runtime.
+-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
++        futures::executor::block_on(fut)
+     }
+ }
+ 
+diff --git a/src/tui/backend.rs b/src/tui/backend.rs
+index a1cc715..15dc724 100644
+--- a/src/tui/backend.rs
++++ b/src/tui/backend.rs
+@@ -10,13 +10,13 @@ use crossterm::event::{
+ use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+ use crossterm::{self, cursor};
+ use eyre::Result;
+-use futures::{FutureExt as _, StreamExt as _};
+ use ratatui::layout::Rect;
+ use ratatui::prelude::{Backend, CrosstermBackend};
+ use ratatui::{TerminalOptions, Viewport};
+-use tokio::sync::mpsc::{Receiver, Sender, channel};
+-use tokio::task::JoinHandle;
+-use tokio_util::sync::CancellationToken;
++use crossbeam_channel::{Receiver, Sender, unbounded};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::thread::JoinHandle;
+ 
+ use super::util::cursor_pos_from_tty;
+ use super::{Event, Size, TICK_RATE};
+@@ -30,7 +30,7 @@ where
+ {
+     /// The ratatui terminal instance
+     pub terminal: ratatui::Terminal<B>,
+-    /// Background task handle for event polling
++    /// Background thread handle for event polling
+     pub task: Option<JoinHandle<()>>,
+     /// Receiver for TUI events
+     pub event_rx: Receiver<Event>,
+@@ -38,8 +38,8 @@ where
+     pub event_tx: Sender<Event>,
+     /// Tick rate for updates (ticks per second)
+     pub tick_rate: f64,
+-    /// Token for cancelling background tasks
+-    pub cancellation_token: CancellationToken,
++    /// Flag for cancelling background threads
++    pub cancellation_token: Arc<AtomicBool>,
+     /// Whether running in fullscreen mode
+     pub is_fullscreen: bool,
+     /// The terminal's rect (drawing) area, set if the layout is inline
+@@ -79,7 +79,7 @@ where
+     ///
+     /// Panics if the terminal size cannot be read from the backend.
+     pub fn new_with_height_and_backend(backend: B, height: Size) -> Result<Self> {
+-        let event_channel = channel(1024 * 1024);
++        let event_channel = unbounded();
+ 
+         let term_height = backend.size().expect("Failed to get terminal height").height;
+         let lines = match height {
+@@ -120,7 +120,7 @@ where
+             event_rx: event_channel.1,
+             event_tx: event_channel.0,
+             tick_rate: f64::from(TICK_RATE),
+-            cancellation_token: CancellationToken::default(),
++            cancellation_token: Arc::new(AtomicBool::new(false)),
+             is_fullscreen: lines.is_none(),
+             enable_mouse: true,
+         })
+@@ -221,15 +221,12 @@ where
+     pub fn stop_and_join(&mut self) {
+         self.cancel();
+         if let Some(task) = self.task.take() {
+-            // We are on a synchronous call stack nested inside the async event
+-            // loop. `block_in_place` moves this worker off the async pool so we
+-            // can block on the task's completion without starving the runtime.
+-            let _ = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(task));
++            let _ = task.join();
+         }
+     }
+     /// Cancels all background tasks
+     pub fn cancel(&self) {
+-        self.cancellation_token.cancel();
++        self.cancellation_token.store(true, Ordering::Relaxed);
+     }
+     /// Starts the event loop for handling keyboard and timer events
+     pub fn start(&mut self) {
+@@ -244,52 +241,47 @@ where
+         // `stop_and_join`, or a prior `start`) would make the new task observe
+         // the cancellation immediately and exit without reading any input.
+         // This is what lets the reader resume after an `execute` action.
+-        self.cancellation_token = CancellationToken::new();
++        self.cancellation_token = Arc::new(AtomicBool::new(false));
+         let cancellation_token_clone = self.cancellation_token.clone();
+-        self.task = Some(tokio::spawn(async move {
+-            let mut reader = crossterm::event::EventStream::new();
+-            let mut tick_interval = tokio::time::interval(tick_delay);
+-            loop {
+-                let tick_delay = tick_interval.tick();
+-                let crossterm_event = reader.next().fuse();
+-                tokio::select! {
+-                    () = cancellation_token_clone.cancelled() => {
+-                        break;
+-                    }
+-                    maybe_event = crossterm_event => {
+-                      match maybe_event {
+-                        Some(Ok(crossterm::event::Event::Key(key))) => {
+-                          if key.kind == KeyEventKind::Press {
++        self.task = Some(std::thread::spawn(move || loop {
++            if cancellation_token_clone.load(Ordering::Relaxed) {
++                break;
++            }
++            match crossterm::event::poll(tick_delay) {
++                Ok(true) => match crossterm::event::read() {
++                    Ok(crossterm::event::Event::Key(key)) => {
++                        if key.kind == KeyEventKind::Press {
+                             _ = event_tx_clone.try_send(Event::Key(key));
+-                          }
+-                        }
+-                        Some(Ok(crossterm::event::Event::Paste(text))) => {
+-                          _ = event_tx_clone.try_send(Event::Paste(text));
+-                        }
+-                        Some(Ok(crossterm::event::Event::Mouse(mouse))) => {
+-                          _ = event_tx_clone.try_send(Event::Mouse(mouse));
+                         }
+-                        Some(Ok(crossterm::event::Event::Resize(cols, rows))) => {
+-                          _ = event_tx_clone.try_send(Event::Resize(cols, rows));
+-                          _ = event_tx_clone.try_send(Event::Render);
+-                        }
+-                        Some(Err(e)) => {
+-                          _ = event_tx_clone.try_send(Event::Error(e.to_string()));
+-                        }
+-                        None | Some(Ok(_)) => {},
+-                      }
+-                    },
+-                    _ = tick_delay => {
+-                        _ = event_tx_clone.try_send(Event::Heartbeat);
+-                    },
++                    }
++                    Ok(crossterm::event::Event::Paste(text)) => {
++                        _ = event_tx_clone.try_send(Event::Paste(text));
++                    }
++                    Ok(crossterm::event::Event::Mouse(mouse)) => {
++                        _ = event_tx_clone.try_send(Event::Mouse(mouse));
++                    }
++                    Ok(crossterm::event::Event::Resize(cols, rows)) => {
++                        _ = event_tx_clone.try_send(Event::Resize(cols, rows));
++                        _ = event_tx_clone.try_send(Event::Render);
++                    }
++                    Ok(_) => {}
++                    Err(e) => {
++                        _ = event_tx_clone.try_send(Event::Error(e.to_string()));
++                    }
++                },
++                Ok(false) => {
++                    _ = event_tx_clone.try_send(Event::Heartbeat);
++                }
++                Err(e) => {
++                    _ = event_tx_clone.try_send(Event::Error(e.to_string()));
+                 }
+             }
+         }));
+     }
+ 
+     /// Gets the next event from the event queue
+-    pub async fn next(&mut self) -> Option<Event> {
+-        self.event_rx.recv().await
++    pub fn next(&mut self) -> Option<Event> {
++        self.event_rx.recv().ok()
+     }
+ 
+     fn execute_enter(&mut self) -> Result<()> {
+@@ -459,8 +451,8 @@ where
+     B::Error: Send + Sync + 'static,
+ {
+     fn drop(&mut self) {
+-        if let Some(t) = self.task.take() {
+-            t.abort();
++        if self.task.take().is_some() {
++            self.cancel();
+         }
+         let _ = self.exit();
+     }
+diff --git a/src/tui/preview.rs b/src/tui/preview.rs
+index 689815e..28cad21 100644
+--- a/src/tui/preview.rs
++++ b/src/tui/preview.rs
+@@ -1,6 +1,5 @@
+ use ansi_to_tui::IntoText;
+ use eyre::{Result, eyre};
+-use portable_pty::{PtyPair, PtySize, native_pty_system};
+ use ratatui::layout::Alignment;
+ use ratatui::prelude::Backend;
+ use ratatui::style::Stylize;
+@@ -161,12 +160,14 @@ fn terminate_plain_child(child: &PlainChild) {
+         return;
+     };
+ 
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "zos")))]
+     if let Ok(process_group) = i32::try_from(child.id()) {
+-        use nix::sys::signal::{Signal, killpg};
+-        use nix::unistd::Pid;
+-
+-        let _ = killpg(Pid::from_raw(process_group), Signal::SIGKILL);
++        let _ = unsafe { libc::killpg(process_group, libc::SIGKILL) };
++    }
++    #[cfg(target_os = "zos")]
++    {
++        // z/OS has no process groups; kill the child directly
++        let _ = child.kill();
+     }
+ 
+     #[cfg(windows)]
+@@ -292,8 +293,6 @@ pub struct Preview {
+     pub border: BorderType,
+     pub direction: Direction,
+     pub wrap: bool,
+-    pty: Option<PtyPair>,
+-    pty_child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+     #[cfg(feature = "image")]
+     image: bool,
+     #[cfg(feature = "image")]
+@@ -360,20 +359,6 @@ impl Preview {
+         }
+     }
+ 
+-    fn init_pty(&mut self) {
+-        let pty_system = native_pty_system();
+-        let cols = if self.wrap { self.cols } else { 1024 };
+-        let pair = pty_system.openpty(PtySize {
+-            rows: self.rows,
+-            cols,
+-            pixel_width: 0,
+-            pixel_height: 0,
+-        });
+-        match pair {
+-            Ok(p) => self.pty = Some(p),
+-            Err(e) => warn!("failed to init preview pty: {e:?}"),
+-        }
+-    }
+ 
+     /// Filter out terminal query sequences from the output and respond to them.
+     /// This prevents programs like delta from waiting for responses and timing out.
+@@ -507,24 +492,6 @@ impl Preview {
+             terminate_plain_child(&child);
+         }
+ 
+-        if let Some(mut child) = self.pty_child.take() {
+-            trace!("killing pty child process");
+-            match child.try_wait() {
+-                Ok(Some(status)) => {
+-                    trace!("child already exited with status: {status:?}");
+-                }
+-                Ok(None) => {
+-                    trace!("child still running, sending kill signal");
+-                    if let Err(e) = child.kill() {
+-                        trace!("failed to kill pty child: {e:?}");
+-                    }
+-                }
+-                Err(e) => {
+-                    debug!("error checking child status: {e:?}");
+-                    let _ = child.kill();
+-                }
+-            }
+-        }
+     }
+ 
+     pub(crate) fn spawn_callback<B: Backend>(
+@@ -585,7 +552,7 @@ impl Preview {
+                 {
+                     *content = PreviewContent::Text(Text::raw(error));
+                 }
+-                let _ = event_tx.blocking_send(Event::PreviewReady);
++                let _ = event_tx.send(Event::PreviewReady);
+             }
+         }));
+     }
+@@ -632,130 +599,14 @@ impl Preview {
+ 
+                 if let Ok(mut c) = content.write() {
+                     *c = res;
+-                    let _ = event_tx_clone.blocking_send(Event::PreviewReady);
++                    let _ = event_tx_clone.send(Event::PreviewReady);
+                 }
+             }));
+ 
+             return Ok(());
+         }
+ 
+-        if let Some(pty) = self.pty.take() {
+-            // Ensure the PTY has the correct display dimensions before spawning.
+-            // init_pty() creates PTYs with 1024 cols for non-wrap mode (for the terminal's
+-            // horizontal scrolling), but the child process needs to see the actual display size.
+-            // render() only resizes when the area changes, so if spawn() is called twice at the
+-            // same area size, the second PTY would still have 1024 cols.
+-            if self.rows > 0 && self.cols > 0 {
+-                let _ = pty.master.resize(PtySize {
+-                    rows: self.rows,
+-                    cols: self.cols,
+-                    pixel_width: 0,
+-                    pixel_height: 0,
+-                });
+-            }
+-            trace!(
+-                "spawning preview cmd {cmd} in pty (rows={}, cols={})",
+-                self.rows, self.cols
+-            );
+-            self.init_pty();
+-            trace!("initialized pty");
+-            // no PTY on windows, we can keep sh
+-            let mut shell_cmd = portable_pty::CommandBuilder::new("/bin/sh");
+-            shell_cmd.env("ROWS", self.rows.to_string());
+-            shell_cmd.env("COLUMNS", self.cols.to_string());
+-            shell_cmd.env("PAGER", "");
+-            shell_cmd.arg("-c");
+-            if let Ok(cwd) = env::current_dir() {
+-                shell_cmd.cwd(cwd);
+-            }
+-            shell_cmd.arg(cmd);
+-            self.pty_child = Some(pty.slave.spawn_command(shell_cmd).map_err(|e| {
+-                warn!("{:#?}", e.backtrace());
+-                eyre!(Box::<dyn std::error::Error + Send + Sync + 'static>::from(e))
+-            })?);
+-
+-            let mut reader = pty
+-                .master
+-                .try_clone_reader()
+-                .map_err(|e| eyre!(Box::<dyn std::error::Error + Send + Sync + 'static>::from(e)))?;
+-
+-            // Get a writer to respond to terminal queries
+-            let mut esc_writer = pty
+-                .master
+-                .take_writer()
+-                .map_err(|e| eyre!(Box::<dyn std::error::Error + Send + Sync + 'static>::from(e)))?;
+-
+-            let (interrupt_tx, interrupt_rx) = mpsc::channel();
+-            self.interrupt_tx = Some(interrupt_tx);
+-
+-            // Create avt terminal for PTY output with bounded scrollback
+-            let cols = if self.wrap { self.cols } else { 1024 };
+-            let parser = Arc::new(RwLock::new(PreviewTerminal::new(self.rows, cols, VT_SCROLLBACK)));
+-
+-            // Update content to use the parser
+-            if let Ok(mut c) = content.write() {
+-                *c = PreviewContent::Terminal(parser.clone());
+-            }
+-
+-            self.thread_handle = Some(std::thread::spawn(move || {
+-                let mut buf = [0u8; 8192];
+-                let mut unprocessed_buf = Vec::new();
+-
+-                trace!("preview reader thread started");
+-
+-                loop {
+-                    if interrupt_rx.try_recv().is_ok() {
+-                        trace!("interrupt signal received, exiting");
+-                        return;
+-                    }
+-
+-                    match reader.read(&mut buf) {
+-                        Ok(0) => {
+-                            trace!("reached EOF");
+-                            break;
+-                        }
+-                        Ok(size) => {
+-                            trace!("read {size} bytes");
+-                            unprocessed_buf.extend_from_slice(&buf[..size]);
+-
+-                            // Filter out terminal query sequences and respond to them
+-                            // This prevents programs like delta from waiting for responses
+-                            let filtered = Self::filter_and_respond_to_queries(&unprocessed_buf, &mut esc_writer);
+-
+-                            if let Ok(mut parser_guard) = parser.write() {
+-                                parser_guard.process(&filtered);
+-                            }
+-
+-                            // Clear the processed portion of the buffer
+-                            unprocessed_buf.clear();
+ 
+-                            // Check interrupt after processing
+-                            if interrupt_rx.try_recv().is_ok() {
+-                                trace!("interrupt signal received during read block, exiting");
+-                                return;
+-                            }
+-                        }
+-                        Err(e) => {
+-                            trace!("read error {e:?}");
+-                            break;
+-                        }
+-                    }
+-                }
+-
+-                if let Ok(mut parser) = parser.write() {
+-                    parser.finish();
+-                }
+-
+-                // Last check, I promise
+-                if interrupt_rx.try_recv().is_ok() {
+-                    trace!("interrupt signal received, exiting");
+-                    return;
+-                }
+-
+-                trace!("read complete");
+-                let _ = event_tx_clone.blocking_send(Event::PreviewReady);
+-            }));
+-        } else {
+             trace!("spawning preview cmd {cmd}");
+             let mut shell_cmd = crate::shell_cmd(cmd);
+             shell_cmd
+@@ -767,7 +618,7 @@ impl Preview {
+             if let Ok(cwd) = env::current_dir() {
+                 shell_cmd.current_dir(cwd);
+             }
+-            #[cfg(unix)]
++            #[cfg(all(unix, not(target_os = "zos")))]
+             {
+                 use std::os::unix::process::CommandExt as _;
+                 shell_cmd.process_group(0);
+@@ -788,7 +639,7 @@ impl Preview {
+                 Ok(child) => child,
+                 Err(error) => {
+                     log::info!("Shell cmd in error: {error:?}");
+-                    let _ = event_tx_clone.blocking_send(Event::PreviewReady);
++                    let _ = event_tx_clone.send(Event::PreviewReady);
+                     return Ok(());
+                 }
+             };
+@@ -855,10 +706,9 @@ impl Preview {
+ 
+                 if !cancelled.load(Ordering::Acquire) {
+                     trace!("sending ready ping");
+-                    let _ = event_tx_clone.blocking_send(Event::PreviewReady);
++                    let _ = event_tx_clone.send(Event::PreviewReady);
+                 }
+             }));
+-        }
+         Ok(())
+     }
+ 
+@@ -951,10 +801,6 @@ impl Preview {
+ 
+ impl Drop for Preview {
+     fn drop(&mut self) {
+-        if let Some(pty) = self.pty.take() {
+-            let w = pty.master.take_writer();
+-            drop(w);
+-        }
+         self.kill();
+     }
+ }
+@@ -977,8 +823,6 @@ impl SkimWidget for Preview {
+             interrupt_tx: None,
+             plain_child: None,
+             plain_cancelled: None,
+-            pty: None,
+-            pty_child: None,
+             #[cfg(feature = "image")]
+             image: options.image.is_some(),
+             #[cfg(feature = "image")]
+@@ -987,10 +831,6 @@ impl SkimWidget for Preview {
+             loading: false,
+             spinner_start: Instant::now(),
+         };
+-        #[cfg(target_os = "linux")]
+-        if options.preview_window.pty {
+-            res.init_pty();
+-        }
+         res
+     }
+ 
+@@ -998,13 +838,6 @@ impl SkimWidget for Preview {
+         if self.rows != area.height || self.cols != area.width {
+             self.rows = area.height;
+             self.cols = area.width;
+-            self.pty.as_ref().map(|p| {
+-                p.master.resize(PtySize {
+-                    rows: self.rows,
+-                    cols: self.cols,
+-                    ..Default::default()
+-                })
+-            });
+         }
+         let Ok(mut content) = self.content.try_write() else {
+             return SkimRender::default();
+diff --git a/src/tui/util.rs b/src/tui/util.rs
+index d61918a..6121881 100644
+--- a/src/tui/util.rs
++++ b/src/tui/util.rs
+@@ -375,7 +375,6 @@ pub(crate) fn cursor_pos_from_tty() -> io::Result<(u16, u16)> {
+     let mut tty = OpenOptions::new()
+         .read(true)
+         .write(true)
+-        .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+         .open("/dev/tty")?;
+     let delimiter = b'R';
+     // Where is the cursor?
+@@ -384,21 +383,29 @@ pub(crate) fn cursor_pos_from_tty() -> io::Result<(u16, u16)> {
+     let mut buf: [u8; 32] = [0; 32];
+     let mut read_pos = 0;
+ 
+-    let mut timeout = nix::sys::time::TimeVal::new(3, 0);
++    use std::os::fd::AsRawFd as _;
++    let fd = tty.as_raw_fd();
++    // z/OS: no nix crate; block on the tty fd with libc::poll (3s timeout)
++    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+     loop {
+-        let mut rfds = nix::sys::select::FdSet::new();
+-        rfds.insert(tty.as_fd());
+-        match nix::sys::select::select(
+-            rfds.highest().unwrap().as_raw_fd() + 1,
+-            Some(&mut rfds),
+-            None,
+-            None,
+-            Some(&mut timeout),
+-        ) {
+-            Ok(0) => {
+-                return Err(io::Error::other("Cursor position detection timed out."));
++        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
++        if remaining.is_zero() {
++            return Err(io::Error::other("Cursor position detection timed out."));
++        }
++        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
++        let rc = unsafe {
++            libc::poll(&mut pfd, 1, remaining.as_millis().min(i32::MAX as u128) as i32)
++        };
++        match rc {
++            0 => return Err(io::Error::other("Cursor position detection timed out.")),
++            n if n < 0 => {
++                let err = io::Error::last_os_error();
++                if err.kind() == io::ErrorKind::Interrupted {
++                    continue;
++                }
++                return Err(err);
+             }
+-            Ok(1) => match tty.read(&mut buf[read_pos..]) {
++            _ => match tty.read(&mut buf[read_pos..]) {
+                 Ok(n) => {
+                     read_pos += n;
+                     if buf[read_pos - 1] == delimiter {
+@@ -408,11 +415,6 @@ pub(crate) fn cursor_pos_from_tty() -> io::Result<(u16, u16)> {
+                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                 Err(e) => return Err(e),
+             },
+-            Err(nix::errno::Errno::EINTR) => {}
+-            Err(errno) => {
+-                return Err(io::Error::from_raw_os_error(errno as i32));
+-            }
+-            Ok(_) => unreachable!(),
+         }
+     }
+     // The answer will look like `ESC [ Cy ; Cx R`.

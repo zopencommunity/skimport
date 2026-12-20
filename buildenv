@@ -1,0 +1,257 @@
+# bump: skim-version /SKIM_VERSION="(.*)"/ https://github.com/lotabout/skim.git|semver:*
+SKIM_VERSION="5.9.0"
+
+###
+### Build control file for the skim port
+###
+### RUST CLI TOOL: skim — a general-purpose fuzzy finder (fzf alternative).
+### Cross-compiled on LoP (Linux on Power) with IBM's s390x-ibm-zos rustc,
+### linked natively on z/OS with clang++.
+###
+### z/OS notes:
+### - tokio requires mio/epoll (no z/OS support) -> the async event loop
+###   is rewritten synchronously (std threads + crossbeam-channel), see
+###   patches/zos.patch.
+### - portable-pty/mimalloc/nix removed (no PTY API, C allocator, no z/OS
+###   libc coverage); preview commands run through plain pipes.
+### - crossterm is a full z/OS port (~/rust_overlays/crossterm-zos on LoP):
+###   libc::poll()-based event source, termios raw mode via libc-zos,
+###   resize detection by size polling instead of SIGWINCH.
+###
+
+export ZOPEN_PROJECT_NAME="skim"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://github.com/lotabout/skim.git"
+export ZOPEN_STABLE_TAG="v${SKIM_VERSION}"
+export ZOPEN_STABLE_DEPS="coreutils zoslib"
+export ZOPEN_DEV_URL="https://github.com/lotabout/skim.git"
+export ZOPEN_DEV_DEPS="coreutils zoslib"
+export ZOPEN_CATEGORIES="utilities development"
+export ZOPEN_RUNTIME_DEPS=""
+
+export ZOPEN_MAKE="zopen_custom_build"
+export ZOPEN_CHECK="zopen_check"
+export ZOPEN_INSTALL="zopen_install_all"
+export ZOPEN_COMP=skip
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_CONFIGURE=skip
+
+ZOS_CLANGXX="${ZOS_CLANGXX:-$(command -v clang++ 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang++)}"
+ZOS_CLANG="${ZOS_CLANG:-$(command -v clang 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang)}"
+
+# Always prefer the port-shipped zopen-lop-lib (old API: lop_put_file /
+# lop_rust_retrieve); the meta copy (zopen-build's MYDIR) has a different,
+# incompatible API. Resolve via BASH_SOURCE = this buildenv's port dir.
+ZOPEN_LOP_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/zopen-lop-lib"
+. "${ZOPEN_LOP_LIB}"
+
+ZOPEN_LOP_SUPPORT_DIR="${ZOPEN_LOP_SUPPORT_DIR:-$(dirname "${ZOPEN_LOP_LIB}")/lop-support}"
+
+# LoP cross-compilation host and toolchain (IBM s390x-ibm-zos rustc 1.86;
+# the matching cargo 1.86 lives under ~/.rustup — ~/.cargo/bin/cargo is 1.98
+# and emits flags rustc 1.86 rejects)
+export LOP_HOST="${LOP_HOST:-Harithamma-D@fxcomp9-01.dev.fyre.ibm.com}"
+export LOP_SSH_OPTS="${LOP_SSH_OPTS:--o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -o ConnectTimeout=15}"
+export LOP_RUSTC="${LOP_RUSTC:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/rustcross/260610/usr/local/bin/rustc}"
+export LOP_CARGO="${LOP_CARGO:-/home/Harithamma-D/.rustup/toolchains/1.86.0-powerpc64le-unknown-linux-gnu/bin/cargo}"
+export LOP_CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN:-/home/Harithamma-D/.rustup/toolchains/1.86.0-powerpc64le-unknown-linux-gnu/bin}"
+export LOP_LLVM_BIN="${LOP_LLVM_BIN:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/llvm/bin}"
+export RUST_TARGET="${RUST_TARGET:-s390x-ibm-zos}"
+
+zopen_get_version() {
+  echo "${SKIM_VERSION}"
+}
+
+zopen_init() {
+  # Pre-built binary already present? skip the LoP leg
+  if [ -f "sk" ] && [ -f "lib/skim_all.a" ]; then
+    echo "[INFO] Pre-built sk already present"
+    return 0
+  fi
+
+  lop_check || return 4
+
+  SK_PORT_DIR=$(cd .. && pwd)
+  echo "[INFO] Packaging skim sources for LoP..."
+  SRC_TARBALL="/tmp/skim_src_$$.tar"
+  GTAR="/home/haritha/zopen_23may/zopen/usr/local/altbin/tar"
+  [ -x "${GTAR}" ] || GTAR="$(command -v gtar 2>/dev/null || command -v tar 2>/dev/null || echo /bin/tar)"
+  "${GTAR}" cf "${SRC_TARBALL}" --exclude=.git --exclude=target --exclude=node_modules . || {
+    printError "failed to create source tarball"; return 4
+  }
+
+  ${LOP_SSH} "${LOP_HOST}" "rm -rf ${LOP_WORK_DIR} && mkdir -p ${LOP_WORK_DIR}" || return 4
+  lop_put_file "${SRC_TARBALL}" "${LOP_WORK_DIR}/src.tar" || { rm -f "${SRC_TARBALL}"; return 4; }
+  rm -f "${SRC_TARBALL}"
+
+  echo "[INFO] Building skim on LoP..."
+  if ! lop_skim_build; then
+    printError "skim build on LoP failed"
+    lop_cleanup
+    return 4
+  fi
+
+  mkdir -p lib
+  NOBJS=$(lop_rust_retrieve "lib/skim_all.a") || {
+    printError "object retrieval failed"
+    lop_cleanup
+    return 4
+  }
+  echo "[INFO] ${NOBJS} GOFF objects archived"
+  lop_cleanup force
+
+  # link the executable on z/OS
+  echo "[INFO] Linking sk binary on z/OS..."
+
+  # rust_alloc_shims.c — GOFF drops the weak __rust_alloc family
+  cat > rust_alloc_shims.c <<'SHIMEOF'
+#define _XOPEN_SOURCE 600
+#include <stdlib.h>
+#include <string.h>
+void *__rust_alloc(unsigned long size, unsigned long align) {
+    void *p = 0;
+    if (posix_memalign(&p, align > 8 ? align : 8, size) != 0) return 0;
+    return p;
+}
+void __rust_dealloc(void *ptr, unsigned long s, unsigned long a) { free(ptr); }
+void *__rust_alloc_zeroed(unsigned long size, unsigned long align) {
+    void *p = __rust_alloc(size, align);
+    if (p) memset(p, 0, size);
+    return p;
+}
+void *__rust_realloc(void *ptr, unsigned long s, unsigned long a, unsigned long n) {
+    void *p = __rust_alloc(n, a);
+    if (p) { memcpy(p, ptr, n); free(ptr); }
+    return p;
+}
+SHIMEOF
+  chtag -tc ISO8859-1 rust_alloc_shims.c 2>/dev/null
+  "${ZOS_CLANG}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -c rust_alloc_shims.c -o rust_alloc_shims.o || return 4
+
+  # Link with DIRECT object files: the binder's archive symbol index
+  # does not reliably resolve all symbols for large object sets.
+  rm -rf objflat && mkdir -p objflat
+  (cd objflat && ar x "${SK_PORT_DIR}/skim/lib/skim_all.a") || {
+    printError "failed to extract objects from skim_all.a"; return 4
+  }
+  chtag -r objflat/*.o 2>/dev/null
+  NOBJ=$(ls objflat/*.o 2>/dev/null | wc -l)
+  [ "${NOBJ}" -gt 0 ] || { printError "no objects extracted"; return 4; }
+  echo "[INFO] Linking ${NOBJ} direct GOFF objects"
+
+  "${ZOS_CLANGXX}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -o sk objflat/*.o rust_alloc_shims.o \
+    -Wl,-x,"${ZOPEN_LOP_SUPPORT_DIR}/libunwind.x" \
+    -L"${ZOSLIB_HOME}/lib" -lzoslib \
+    "${ZOPEN_LOP_SUPPORT_DIR}/zos_shims.o" || {
+    printError "failed to link sk"
+    return 4
+  }
+  rm -rf objflat rust_alloc_shims.c rust_alloc_shims.o
+  chmod 755 sk
+  ls -lh sk
+  return 0
+}
+
+lop_skim_build() {
+  ${LOP_SSH} "${LOP_HOST}" \
+    WORK_DIR="${LOP_WORK_DIR}" \
+    RUSTC_BIN="${LOP_RUSTC}" \
+    CARGO_BIN="${LOP_CARGO}" \
+    CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN}" \
+    RUST_TARGET_TRIPLE="${RUST_TARGET}" \
+    LLVM_AR_BIN="${LOP_LLVM_AR}" \
+    LLC_BIN="${LOP_LLC}" \
+    bash <<'LOP_SK_EOF'
+set -e
+cd "$WORK_DIR"
+mkdir -p src && tar xf src.tar -C src
+cd src
+
+export PATH="$CARGO_HOME_BIN:$PATH"
+export RUSTC="$RUSTC_BIN"
+
+# The z/OS source changes (async->sync rewrite, dep removals, overlays,
+# lto=false) are applied by zopen-build from patches/zos.patch.
+
+echo "[LoP] cargo build --release skim (bin link failure is EXPECTED)"
+"$CARGO_BIN" build --release --target "$RUST_TARGET_TRIPLE" --bin sk --ignore-rust-version > /tmp/skim_cargo.log 2>&1 || true
+
+# skim has a build script: cargo places artifacts under
+# release/build/<crate>/<hash>/out/ instead of release/deps/
+R="$WORK_DIR/src/target/$RUST_TARGET_TRIPLE/release"
+find "$R" -name "sk.*rcgu.o" | grep -q . || { echo "[LoP] ERROR: sk bin objects missing"; tail -40 /tmp/skim_cargo.log; exit 1; }
+
+SYSROOT=$("$RUSTC_BIN" --print sysroot)
+mkdir -p "$WORK_DIR/objflat"
+i=0
+for lib in $(find "$R" -name "*.rlib"); do
+  case "$(basename $lib)" in *.old) continue;; esac
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+# the bin crate's own codegen objects:
+find "$R" -name "sk.*rcgu.o" -exec cp {} "$WORK_DIR/objflat/" \; 2>/dev/null
+for lib in "$SYSROOT"/lib/rustlib/$RUST_TARGET_TRIPLE/lib/*.rlib; do
+  case "$lib" in *.old) continue;; esac
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+for sk_d in "$WORK_DIR"/x*; do
+  [ -d "$sk_d" ] || continue
+  for f in "$sk_d"/*.o; do
+    [ -f "$f" ] || continue
+    m=$(xxd -p -l 2 "$f" 2>/dev/null || echo xx)
+    if [ "$m" = "4243" ]; then
+      "$LLC_BIN" -mtriple=$RUST_TARGET_TRIPLE -filetype=obj -relocation-model=pic -o "$WORK_DIR/objflat/$(basename $sk_d)_$(basename $f)" "$f"
+    elif [ "$m" = "03f0" ]; then
+      cp "$f" "$WORK_DIR/objflat/$(basename $sk_d)_$(basename $f)"
+    fi
+  done
+done
+rm -rf "$WORK_DIR"/x*
+N=$(ls "$WORK_DIR"/objflat/*.o | wc -l)
+echo "[LoP] collected $N GOFF objects"
+[ "$N" -gt 0 ] || { echo "[LoP] ERROR: no objects collected"; exit 1; }
+tar czf "$WORK_DIR/objects.tar.gz" --owner=0 --group=0 --numeric-owner -C "$WORK_DIR/objflat" .
+echo "[LoP] LOP_SKIM_BUILD_DONE"
+LOP_SK_EOF
+}
+
+zopen_check() {
+  # non-interactive filter mode: pipe items, match, compare output
+  SK_PORT_DIR=$(cd .. && pwd)
+  CHECK_SH="${SK_PORT_DIR}/patches/smoke_test.sh"
+  [ -f "${CHECK_SH}" ] || { echo "[INFO] no smoke test script; skipping"; return 0; }
+  LIBPATH="${ZOSLIB_HOME}/lib:${LIBPATH}" bash "${CHECK_SH}" ./sk || return 1
+  return 0
+}
+
+zopen_check_results() {
+  dir="$1"
+  pfx="$2"
+  chk="$1/$2_check.log"
+  passed=$(grep -c "SMOKE_TOTAL=1 ok" "${chk}" 2>/dev/null); passed=${passed:-0}
+  runs=$(grep -c "SMOKE_TOTAL=" "${chk}" 2>/dev/null); runs=${runs:-0}
+  failures=$((runs - passed))
+  echo "actualFailures:${failures}"
+  echo "totalTests:${runs}"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:1"
+}
+
+zopen_custom_build() {
+  # z/OS port: custom build - the binary was linked in zopen_init
+  [ -x ./sk ] || { printError "sk binary missing (zopen_init failed?)"; return 1; }
+  return 0
+}
+
+zopen_install_all() {
+  mkdir -p "${ZOPEN_INSTALL_DIR}/bin"
+  cp ./sk "${ZOPEN_INSTALL_DIR}/bin/sk"
+  chmod 755 "${ZOPEN_INSTALL_DIR}/bin/sk"
+  return 0
+}

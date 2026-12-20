@@ -1,0 +1,323 @@
+#!/bin/sh
+# zopen-lop-lib: shared library for cross-compiling on a LoP (Linux on Power)
+# machine and linking on z/OS.
+#
+# Sourced by zopen cross-compilation drivers (e.g. zopen-rust-cross-compile)
+# and by pure-Rust port buildenvs. Must remain POSIX /bin/sh compatible
+# (zopen-build runs under /bin/sh on z/OS).
+#
+# CRITICAL implementation notes (validated by the qrmi pilot, see
+# DESIGN_META_RUST_CROSS_COMPILE.md section 4):
+#   * /bin/scp on z/OS CORRUPTS binary files (IBM OpenSSH channel-level
+#     ASCII->EBCDIC conversion). ALL transfers MUST use lop_get_file /
+#     lop_put_file, which use `ssh cat` with _TAG_REDIR_OUT=bin and chtag -r.
+#   * z/OS tar auto-tags extracted files ISO8859-1; ar then fails (FSUMF020).
+#     Always run lop_untag_dir after extracting object tarballs.
+#   * z/OS gzip/gunzip fail on tagged files; lop_gunzip uses python3.
+#   * rustc archives (rlib/staticlib) use EBCDIC-header ("ZL") ar format;
+#     extract with the rustcross llvm-ar, not the host ar.
+#   * Rust std rlib members are LLVM bitcode (BC 0xC0DE); codegen to GOFF
+#     with llc. compiler_builtins members are already GOFF.
+
+# ---------------------------------------------------------------------------
+# Configuration (all overridable via environment / buildenv)
+# ---------------------------------------------------------------------------
+LOP_HOST="${LOP_HOST:-Harithamma-D@fxcomp9-01.dev.fyre.ibm.com}"
+LOP_SSH_OPTS="${LOP_SSH_OPTS:--o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -o ConnectTimeout=15}"
+LOP_SSH="/bin/ssh ${LOP_SSH_OPTS}"
+LOP_RUSTC="${LOP_RUSTC:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/rustcross/260610/usr/local/bin/rustc}"
+# NOTE: the rustcross-shipped cargo binary is broken on LoP (libcrypto.so.1.1
+# missing); use the rustup-installed cargo with RUSTC pointed at the cross rustc.
+LOP_CARGO="${LOP_CARGO:-\$HOME/.cargo/bin/cargo}"
+LOP_LLVM_BIN="${LOP_LLVM_BIN:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/llvm/bin}"
+LOP_LLVM_AR="${LOP_LLVM_AR:-${LOP_LLVM_BIN}/llvm-ar}"
+LOP_LLC="${LOP_LLC:-${LOP_LLVM_BIN}/llc}"
+RUST_TARGET="${RUST_TARGET:-s390x-ibm-zos}"
+LOP_WORK_DIR="${LOP_WORK_DIR:-/tmp/zopen_rust_cross_$$}"
+LOP_CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN:-\$HOME/.cargo/bin}"
+# z/OS-targeting C compiler wrapper for C-building crates (aws-lc-sys, ring)
+LOP_CC_ZOS="${LOP_CC_ZOS:-/tmp/cc-zos}"
+# crate overlay dir on LoP (z/OS-patched crates)
+LOP_CRATE_OVERLAY="${LOP_CRATE_OVERLAY:-\$HOME/rust_overlays}"
+RUST_CROSS_KEEP_WORKDIR="${RUST_CROSS_KEEP_WORKDIR:-1}"
+
+# python3 resolver: zopen-build scopes PATH to declared deps, so python3 may
+# not be on PATH even though the system has it.
+lop_resolve_python() {
+  if command -v python3 >/dev/null 2>&1; then
+    command -v python3
+    return 0
+  fi
+  for lrp_cand in \
+    /home/haritha/install_test/usr/lpp/IBM/python/v3r15/pyz/bin/python3 \
+    /usr/lpp/IBM/cyp/v3r12/pyz/bin/python3 \
+    /usr/lpp/IBM/cyp/v3r13/pyz/bin/python3 \
+    /usr/lpp/IBM/cyp/v3r14/pyz/bin/python3; do
+    if [ -x "${lrp_cand}" ]; then
+      echo "${lrp_cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+LOP_PYTHON="${LOP_PYTHON:-$(lop_resolve_python)}"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+lop_log()  { echo "[lop-lib] $*"; }
+lop_warn() { echo "[lop-lib][WARN] $*" >&2; }
+lop_err()  { echo "[lop-lib][ERROR] $*" >&2; }
+
+# lop_check: connectivity + toolchain sanity
+lop_check() {
+  if ! ${LOP_SSH} "${LOP_HOST}" "echo ok" >/dev/null 2>&1; then
+    lop_err "cannot connect to LoP host: ${LOP_HOST}"
+    return 1
+  fi
+  if ! ${LOP_SSH} "${LOP_HOST}" "test -x ${LOP_RUSTC} && test -x ${LOP_LLC}" >/dev/null 2>&1; then
+    lop_err "cross rustc (${LOP_RUSTC}) or llc (${LOP_LLC}) not found on LoP"
+    return 1
+  fi
+  lop_log "LoP connectivity and toolchain OK (${LOP_HOST})"
+  return 0
+}
+
+# lop_put_file LOCAL REMOTE : binary-safe upload (z/OS -> LoP), md5-verified
+lop_put_file() {
+  lpf_local="$1"; lpf_remote="$2"
+  _TAG_REDIR_IN=bin ${LOP_SSH} "${LOP_HOST}" "cat > '${lpf_remote}'" < "${lpf_local}" || {
+    lop_err "lop_put_file failed: ${lpf_local} -> ${LOP_HOST}:${lpf_remote}"
+    return 1
+  }
+  lpf_lmd5=$(md5sum "${lpf_local}" | awk '{print $1}')
+  lpf_rmd5=$(${LOP_SSH} "${LOP_HOST}" "md5sum '${lpf_remote}'" 2>/dev/null | awk '{print $1}')
+  if [ "${lpf_lmd5}" != "${lpf_rmd5}" ]; then
+    lop_err "md5 mismatch after upload: ${lpf_local} (${lpf_lmd5}) vs remote (${lpf_rmd5})"
+    return 1
+  fi
+  return 0
+}
+
+# lop_get_file REMOTE LOCAL : binary-safe download (LoP -> z/OS), md5-verified.
+# NOTE: under zopen-build, _BPXK_AUTOCVT=ON makes the z/OS ssh client convert
+# raw binary downloads (ASCII->EBCDIC, lossy). We therefore transfer as base64
+# (pure ASCII: survives any channel conversion; reversed losslessly in python3:
+# if the received text is EBCDIC-converted, we detect and map it back).
+lop_get_file() {
+  lgf_remote="$1"; lgf_local="$2"
+  lgf_b64="${lgf_local}.b64"
+  rm -f "${lgf_local}" "${lgf_b64}"
+  _TAG_REDIR_OUT=bin ${LOP_SSH} "${LOP_HOST}" "base64 -w0 '${lgf_remote}'" > "${lgf_b64}" 2>/dev/null || {
+    lop_err "lop_get_file failed: ${LOP_HOST}:${lgf_remote}"
+    return 1
+  }
+  chtag -r "${lgf_b64}" 2>/dev/null
+  if "${LOP_PYTHON}" - "${lgf_b64}" "${lgf_local}" <<'LOP_B64_EOF'; then
+import base64, sys
+b64f, out = sys.argv[1], sys.argv[2]
+data = open(b64f, 'rb').read()
+try:
+    raw = base64.b64decode(data, validate=True)
+except Exception:
+    # channel converted ASCII -> EBCDIC; map it back (base64 alphabet is
+    # identical in cp037 and ibm-1047)
+    data = data.decode('cp037', errors='strict').encode('latin-1')
+    raw = base64.b64decode(data, validate=True)
+open(out, 'wb').write(raw)
+LOP_B64_EOF
+    :
+  else
+    lop_err "lop_get_file: base64 decode failed for ${lgf_remote}"
+    return 1
+  fi
+  rm -f "${lgf_b64}"
+  chtag -r "${lgf_local}" 2>/dev/null
+  lgf_lmd5=$(md5sum "${lgf_local}" | awk '{print $1}')
+  lgf_rmd5=$(${LOP_SSH} "${LOP_HOST}" "md5sum '${lgf_remote}'" 2>/dev/null | awk '{print $1}')
+  if [ "${lgf_lmd5}" != "${lgf_rmd5}" ]; then
+    lop_err "md5 mismatch after download: ${lgf_remote} (${lgf_rmd5}) vs local (${lgf_lmd5})"
+    return 1
+  fi
+  return 0
+}
+
+# lop_gunzip FILE.gz : decompress on z/OS without gzip tag issues
+lop_gunzip() {
+  lgg_gz="$1"; lgg_out="${1%.gz}"
+  if [ -z "${LOP_PYTHON}" ]; then
+    lop_err "lop_gunzip: no python3 available"
+    return 1
+  fi
+  "${LOP_PYTHON}" - "${lgg_gz}" "${lgg_out}" <<'LOP_GZ_EOF' || { lop_err "lop_gunzip failed: ${lgg_gz}"; return 1; }
+import gzip, shutil, sys
+with gzip.open(sys.argv[1],'rb') as i, open(sys.argv[2],'wb') as o:
+    shutil.copyfileobj(i,o)
+LOP_GZ_EOF
+  return 0
+}
+
+# lop_untag_dir DIR : remove tags tar applied to extracted files
+lop_untag_dir() {
+  lud_dir="$1"; lud_n=0
+  for lud_f in "${lud_dir}"/*.o "${lud_dir}"/*.a; do
+    [ -f "$lud_f" ] || continue
+    chtag -r "$lud_f" 2>/dev/null && lud_n=$((lud_n+1))
+  done
+  lop_log "untagged ${lud_n} files in ${lud_dir}"
+  return 0
+}
+
+# lop_verify_goff FILE... : check GOFF magic (03 F0) on object files
+lop_verify_goff() {
+  lvg_bad=0
+  for lvg_f in "$@"; do
+    lvg_m=$(head -c 2 "$lvg_f" | od -An -tx1 | tr -d ' \n')
+    if [ "${lvg_m}" != "03f0" ]; then
+      lop_err "not GOFF: ${lvg_f} (magic ${lvg_m})"
+      lvg_bad=$((lvg_bad+1))
+    fi
+  done
+  [ ${lvg_bad} -eq 0 ] || return 1
+  return 0
+}
+
+# lop_cleanup [force] : remove LoP scratch dir
+lop_cleanup() {
+  if [ "$1" = "force" ] || [ "${RUST_CROSS_KEEP_WORKDIR}" != "1" ]; then
+    ${LOP_SSH} "${LOP_HOST}" "rm -rf '${LOP_WORK_DIR}'" 2>/dev/null
+    lop_log "cleaned ${LOP_WORK_DIR} on LoP"
+  else
+    lop_warn "keeping LoP work dir for debugging: ${LOP_WORK_DIR}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Rust-specific build phases
+# ---------------------------------------------------------------------------
+
+# lop_rust_build : expects source tarball at ${LOP_WORK_DIR}/src.tar.gz on
+# LoP (upload with lop_put_file first). Runs cargo build + collects ALL GOFF
+# objects (crate + codegen'd std) into ${LOP_WORK_DIR}/objects.tar.gz on LoP.
+lop_rust_build() {
+  ${LOP_SSH} "${LOP_HOST}" \
+    WORK_DIR="${LOP_WORK_DIR}" \
+    RUSTC_BIN="${LOP_RUSTC}" \
+    CARGO_BIN="${LOP_CARGO}" \
+    CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN}" \
+    RUST_TARGET_TRIPLE="${RUST_TARGET}" \
+    LLVM_AR_BIN="${LOP_LLVM_AR}" \
+    LLC_BIN="${LOP_LLC}" \
+    CC_ZOS="${LOP_CC_ZOS}" \
+    CRATE_OVERLAY="${LOP_CRATE_OVERLAY}" \
+    bash <<'LOP_BUILD_EOF'
+set -e
+cd "$WORK_DIR"
+mkdir -p src && tar xf src.tar.gz -C src
+cd src
+
+# build env for C-building crates (aws-lc-sys, ring)
+export PATH="$CARGO_HOME_BIN:$PATH"
+export RUSTC="$RUSTC_BIN"
+export CC_${RUST_TARGET_TRIPLE//-/_}="$CC_ZOS"
+export AR_${RUST_TARGET_TRIPLE//-/_}=ar
+export LIBCLANG_PATH="${LLVM_AR_BIN%/llvm/bin}/llvm/lib"
+export AWS_LC_SYS_CMAKE_BUILDER=0
+export AWS_LC_SYS_NO_JITTER_ENTROPY=1
+LL=/tmp/llvm-local
+[ -d "$LL" ] || LL="${LLVM_AR_BIN%/bin/llvm-ar}"
+export CFLAGS_${RUST_TARGET_TRIPLE//-/_}="-isystem $LL/lib/clang/19/include -mzos-target=zosv2r5 -D_OPEN_THREADS -D_UNIX03_SOURCE -D_XOPEN_SOURCE=600 -D_POSIX_C_SOURCE=200112L"
+export BINDGEN_EXTRA_CLANG_ARGS="--target=$RUST_TARGET_TRIPLE -isystem /tmp/zos-headers-local -isystem $LL/lib/clang/19/include -mzos-target=zosv2r5 -D_OPEN_THREADS -D_UNIX03_SOURCE -D_XOPEN_SOURCE=600 -D_POSIX_C_SOURCE=200112L -fzos-le-char-mode=ascii"
+
+echo "[LoP] cargo build --release --lib --target $RUST_TARGET_TRIPLE"
+"$CARGO_BIN" build --release --lib --target "$RUST_TARGET_TRIPLE" --ignore-rust-version
+
+# ---- collect objects ----
+SYSROOT=$("$RUSTC_BIN" --print sysroot)
+mkdir -p "$WORK_DIR/objflat"
+i=0
+for lib in "$WORK_DIR"/src/target/$RUST_TARGET_TRIPLE/release/deps/*.rlib \
+           "$WORK_DIR"/src/target/$RUST_TARGET_TRIPLE/release/*.a; do
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+# std rlibs from sysroot: bitcode -> GOFF via llc
+for lib in "$SYSROOT"/lib/rustlib/$RUST_TARGET_TRIPLE/lib/*.rlib; do
+  case "$lib" in *.old) continue;; esac
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+for lrc_d in "$WORK_DIR"/x*; do
+  [ -d "$lrc_d" ] || continue
+  for f in "$lrc_d"/*.o; do
+    [ -f "$f" ] || continue
+    m=$(xxd -p -l 2 "$f" 2>/dev/null || echo xx)
+    if [ "$m" = "4243" ]; then
+      "$LLC_BIN" -mtriple=$RUST_TARGET_TRIPLE -filetype=obj -o "$WORK_DIR/objflat/$(basename $lrc_d)_$(basename $f)" "$f"
+    elif [ "$m" = "03f0" ]; then
+      cp "$f" "$WORK_DIR/objflat/$(basename $lrc_d)_$(basename $f)"
+    fi
+  done
+done
+rm -rf "$WORK_DIR"/x*
+N=$(ls "$WORK_DIR"/objflat/*.o | wc -l)
+echo "[LoP] collected $N GOFF objects"
+[ "$N" -gt 0 ] || { echo "[LoP] ERROR: no objects"; exit 1; }
+tar czf "$WORK_DIR/objects.tar.gz" -C "$WORK_DIR/objflat" .
+echo "[LoP] LOP_BUILD_DONE"
+LOP_BUILD_EOF
+}
+
+# lop_rust_retrieve ARCHIVE : download objects.tar.gz, extract, untag, and
+# re-archive with the z/OS ar into ARCHIVE. Echoes the object count.
+lop_rust_retrieve() {
+  lrr_archive="$1"
+  lrr_tmpd=$(dirname "$lrr_archive")/rust_objects_tmp_$$
+  rm -rf "${lrr_tmpd}" && mkdir -p "${lrr_tmpd}"
+  lop_get_file "${LOP_WORK_DIR}/objects.tar.gz" "${lrr_tmpd}/objects.tar.gz" || return 1
+  lop_gunzip "${lrr_tmpd}/objects.tar.gz" || return 1
+  # GNU tar is required: USS tar fails on the pax extended headers the LoP
+  # GNU tar writes (ZOS.ccsid etc.) and exits nonzero on uid/gid restore.
+  lrr_tar="${ZOPEN_GTAR}"
+  if [ -z "${lrr_tar}" ] && command -v gtar >/dev/null 2>&1; then lrr_tar=gtar; fi
+  if [ -z "${lrr_tar}" ]; then
+    for lrr_t in /home/haritha/zopen_23may/zopen/usr/local/altbin/tar /usr/local/bin/tar; do
+      [ -x "${lrr_t}" ] && lrr_tar="${lrr_t}" && break
+    done
+  fi
+  [ -n "${lrr_tar}" ] || lrr_tar=tar
+  (cd "${lrr_tmpd}" && "${lrr_tar}" xf objects.tar) || { lop_err "tar extract failed"; return 1; }
+  lop_untag_dir "${lrr_tmpd}" >/dev/null
+  lrr_first=$(ls "${lrr_tmpd}"/*.o | head -1)
+  lop_verify_goff "${lrr_first}" || return 1
+  rm -f "${lrr_archive}"
+  # batch the insert: USS ar hits memory limits with thousands of files on
+  # the command line; insert in chunks of 200
+  lrr_first=1
+  ls "${lrr_tmpd}"/*.o > "${lrr_tmpd}/objlist"
+  lrr_total=$(wc -l < "${lrr_tmpd}/objlist")
+  lrr_done=0
+  while [ ${lrr_done} -lt ${lrr_total} ]; do
+    lrr_batch=$(sed -n "$((${lrr_done}+1)),$((${lrr_done}+200))p" "${lrr_tmpd}/objlist")
+    if [ ${lrr_first} -eq 1 ]; then
+      ar rcs "${lrr_archive}" ${lrr_batch} || { lop_err "z/OS ar failed (batch 1)"; return 1; }
+      lrr_first=0
+    else
+      ar r "${lrr_archive}" ${lrr_batch} || { lop_err "z/OS ar failed (batch at ${lrr_done})"; return 1; }
+    fi
+    lrr_done=$((lrr_done+200))
+  done
+  lrr_n=$(ls "${lrr_tmpd}"/*.o | wc -l)
+  rm -rf "${lrr_tmpd}"
+  lop_log "re-archived ${lrr_n} GOFF objects into ${lrr_archive}"
+  echo "${lrr_n}"
+}
+
+# zopen_lop_zos_link_flags : echo the z/OS link flags validated by the pilot
+# (clang++ driver + libunwind side-deck + zoslib + shims).
+zopen_lop_zos_link_flags() {
+  zlz_support_dir="${ZOPEN_LOP_SUPPORT_DIR:-${ZOPEN_LOP_SUPPORT_DIR_DEFAULT}}"
+  echo "-Wl,-x,${zlz_support_dir}/libunwind.x -L${ZOSLIB_HOME}/lib -lzoslib ${zlz_support_dir}/zos_shims.o"
+}
