@@ -32,3 +32,4 @@ sk --version
 ls | sk --filter 'pattern'   # non-interactive filter mode
 vim $(sk)                     # interactive (requires a TTY)
 ```
+
