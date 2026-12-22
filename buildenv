@@ -36,8 +36,8 @@ export ZOPEN_COMP=skip
 export ZOPEN_BOOTSTRAP="skip"
 export ZOPEN_CONFIGURE=skip
 
-ZOS_CLANGXX="${ZOS_CLANGXX:-$(command -v clang++ 2>/dev/null || echo /path/to/oelcpp/bin/clang++)}"
-ZOS_CLANG="${ZOS_CLANG:-$(command -v clang 2>/dev/null || echo /path/to/oelcpp/bin/clang)}"
+ZOS_CLANGXX="${ZOS_CLANGXX:-clang++}"
+ZOS_CLANG="${ZOS_CLANG:-clang}"
 
 # Always prefer the port-shipped zopen-lop-lib (old API: lop_put_file /
 # lop_rust_retrieve); the meta copy (zopen-build's MYDIR) has a different,
@@ -54,6 +54,17 @@ if [ -z "${LOP_HOST}" ] || [ "${LOP_HOST}" = "user@lop-host.example.com" ]; then
   printError "LOP_HOST is not set. Copy lop-env.example to lop-env.local and fill it in (or export LOP_HOST)."
   return 4
 fi
+
+# LoP cross-compilation host and toolchain (IBM s390x-ibm-zos rustc 1.86;
+# the matching cargo 1.86 lives under ~/.rustup — ~/.cargo/bin/cargo is 1.98
+# and emits flags rustc 1.86 rejects)
+export LOP_HOST="${LOP_HOST:-user@lop-host.example.com}"
+export LOP_SSH_OPTS="${LOP_SSH_OPTS:--o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -o ConnectTimeout=15}"
+export LOP_RUSTC="${LOP_RUSTC:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/rustcross/260610/usr/local/bin/rustc}"
+export LOP_CARGO="${LOP_CARGO:-/path/to/toolchain/bin/cargo}"
+export LOP_CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN:-/path/to/toolchain/bin}"
+export LOP_LLVM_BIN="${LOP_LLVM_BIN:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/llvm/bin}"
+export RUST_TARGET="${RUST_TARGET:-s390x-ibm-zos}"
 
 . "${ZOPEN_LOP_LIB}"
 
@@ -73,16 +84,6 @@ zopen_compile_lop_shims() {
 }
 
 
-# LoP cross-compilation host and toolchain (IBM s390x-ibm-zos rustc 1.86;
-# the matching cargo 1.86 lives under ~/.rustup — ~/.cargo/bin/cargo is 1.98
-# and emits flags rustc 1.86 rejects)
-export LOP_HOST="${LOP_HOST:-user@lop-host.example.com}"
-export LOP_SSH_OPTS="${LOP_SSH_OPTS:--o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -o ConnectTimeout=15}"
-export LOP_RUSTC="${LOP_RUSTC:-/path/to/rustcross/usr/local/bin/rustc}"
-export LOP_CARGO="${LOP_CARGO:-/path/to/toolchain/bin/cargo}"
-export LOP_CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN:-/path/to/toolchain/bin}"
-export LOP_LLVM_BIN="${LOP_LLVM_BIN:-/path/to/rustcross/llvm/bin}"
-export RUST_TARGET="${RUST_TARGET:-s390x-ibm-zos}"
 
 zopen_get_version() {
   echo "${SKIM_VERSION}"
