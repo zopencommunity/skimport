@@ -2,6 +2,8 @@
  *   nrecvfrom/nrecvmsg/nsendmsg -> z/OS LE recvfrom/recvmsg/sendmsg
  *   errno_location              -> LE __errno
  */
+#define _ALL_SOURCE
+#define _XOPEN_SOURCE_EXTENDED 1
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <errno.h>
