@@ -9,3 +9,6 @@ install/
 # Ignore source directories created by zopen-build
 skim/
 skim-*/
+
+# build-generated link shims (compiled by zopen_compile_lop_shims)
+lop-support/*.o
