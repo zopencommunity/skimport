@@ -73,6 +73,21 @@ ZOPEN_LOP_SUPPORT_DIR="${ZOPEN_LOP_SUPPORT_DIR:-$(dirname "${ZOPEN_LOP_LIB}")/lo
 
 # Compile the port's C link shims natively on z/OS (the committed artifacts
 # are sources only - .o files are produced here, every build, fresh).
+
+# Hermetic builds: reset the SOURCE tree to pristine before patches are
+# applied, so every build compiles, transfers and links freshly - no
+# stale binaries, object archives or patched-tree leftovers survive.
+# NOTE: git -C targets the source dir explicitly (the hook's PWD is the
+# port root - a bare `git reset` here would revert the port itself!).
+zopen_pre_patch() {
+  local _src="$(dirname "${BASH_SOURCE[0]}")/skim"
+  [ -d "${_src}/.git" ] || return 0
+  git -C "${_src}" reset --hard -q
+  git -C "${_src}" clean -qfd
+  rm -rf "${_src}/lib" "${_src}/objflat" "${_src}/rust_transfer_manifest.txt"
+  return 0
+}
+
 zopen_compile_lop_shims() {
   local f
   for f in "${ZOPEN_LOP_SUPPORT_DIR}"/*.c; do
@@ -90,11 +105,6 @@ zopen_get_version() {
 }
 
 zopen_init() {
-  # Pre-built binary already present? skip the LoP leg
-  if [ -f "sk" ] && [ -f "lib/skim_all.a" ]; then
-    echo "[INFO] Pre-built sk already present"
-    return 0
-  fi
 
   lop_check || return 4
 
