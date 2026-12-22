@@ -23,9 +23,9 @@ export ZOPEN_PROJECT_NAME="skim"
 export ZOPEN_BUILD_LINE="STABLE"
 export ZOPEN_STABLE_URL="https://github.com/lotabout/skim.git"
 export ZOPEN_STABLE_TAG="v${SKIM_VERSION}"
-export ZOPEN_STABLE_DEPS="coreutils zoslib"
+export ZOPEN_STABLE_DEPS="coreutils zoslib tar"
 export ZOPEN_DEV_URL="https://github.com/lotabout/skim.git"
-export ZOPEN_DEV_DEPS="coreutils zoslib"
+export ZOPEN_DEV_DEPS="coreutils zoslib tar"
 export ZOPEN_CATEGORIES="utilities development"
 export ZOPEN_RUNTIME_DEPS=""
 
@@ -36,16 +36,29 @@ export ZOPEN_COMP=skip
 export ZOPEN_BOOTSTRAP="skip"
 export ZOPEN_CONFIGURE=skip
 
-ZOS_CLANGXX="${ZOS_CLANGXX:-$(command -v clang++ 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang++)}"
-ZOS_CLANG="${ZOS_CLANG:-$(command -v clang 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang)}"
+ZOS_CLANGXX="${ZOS_CLANGXX:-$(command -v clang++ 2>/dev/null || echo /path/to/oelcpp/bin/clang++)}"
+ZOS_CLANG="${ZOS_CLANG:-$(command -v clang 2>/dev/null || echo /path/to/oelcpp/bin/clang)}"
 
 # Always prefer the port-shipped zopen-lop-lib (old API: lop_put_file /
 # lop_rust_retrieve); the meta copy (zopen-build's MYDIR) has a different,
 # incompatible API. Resolve via BASH_SOURCE = this buildenv's port dir.
 ZOPEN_LOP_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/zopen-lop-lib"
+# Site-local machine configuration (lop-env.local is gitignored; see
+# lop-env.example). Everything machine-specific comes from there or the
+# environment - no hostnames or paths are hardcoded in this file.
+_SITE_ENV="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lop-env.local"
+[ -f "${_SITE_ENV}" ] && . "${_SITE_ENV}"
+
+# Guards: fail fast with a clear message instead of a bad default
+if [ -z "${LOP_HOST}" ] || [ "${LOP_HOST}" = "user@lop-host.example.com" ]; then
+  printError "LOP_HOST is not set. Copy lop-env.example to lop-env.local and fill it in (or export LOP_HOST)."
+  return 4
+fi
+
 . "${ZOPEN_LOP_LIB}"
 
 ZOPEN_LOP_SUPPORT_DIR="${ZOPEN_LOP_SUPPORT_DIR:-$(dirname "${ZOPEN_LOP_LIB}")/lop-support}"
+
 
 # Compile the port's C link shims natively on z/OS (the committed artifacts
 # are sources only - .o files are produced here, every build, fresh).
@@ -63,12 +76,12 @@ zopen_compile_lop_shims() {
 # LoP cross-compilation host and toolchain (IBM s390x-ibm-zos rustc 1.86;
 # the matching cargo 1.86 lives under ~/.rustup — ~/.cargo/bin/cargo is 1.98
 # and emits flags rustc 1.86 rejects)
-export LOP_HOST="${LOP_HOST:-Harithamma-D@fxcomp9-01.dev.fyre.ibm.com}"
+export LOP_HOST="${LOP_HOST:-user@lop-host.example.com}"
 export LOP_SSH_OPTS="${LOP_SSH_OPTS:--o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -o ConnectTimeout=15}"
-export LOP_RUSTC="${LOP_RUSTC:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/rustcross/260610/usr/local/bin/rustc}"
-export LOP_CARGO="${LOP_CARGO:-/home/Harithamma-D/.rustup/toolchains/1.86.0-powerpc64le-unknown-linux-gnu/bin/cargo}"
-export LOP_CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN:-/home/Harithamma-D/.rustup/toolchains/1.86.0-powerpc64le-unknown-linux-gnu/bin}"
-export LOP_LLVM_BIN="${LOP_LLVM_BIN:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/llvm/bin}"
+export LOP_RUSTC="${LOP_RUSTC:-/path/to/rustcross/usr/local/bin/rustc}"
+export LOP_CARGO="${LOP_CARGO:-/path/to/toolchain/bin/cargo}"
+export LOP_CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN:-/path/to/toolchain/bin}"
+export LOP_LLVM_BIN="${LOP_LLVM_BIN:-/path/to/rustcross/llvm/bin}"
 export RUST_TARGET="${RUST_TARGET:-s390x-ibm-zos}"
 
 zopen_get_version() {
@@ -87,8 +100,16 @@ zopen_init() {
   SK_PORT_DIR=$(cd .. && pwd)
   echo "[INFO] Packaging skim sources for LoP..."
   SRC_TARBALL="/tmp/skim_src_$$.tar"
-  GTAR="/home/haritha/zopen_23may/zopen/usr/local/altbin/tar"
-  [ -x "${GTAR}" ] || GTAR="$(command -v gtar 2>/dev/null || command -v tar 2>/dev/null || echo /bin/tar)"
+  # GNU tar is required (--exclude); USS tar does not support it
+# GNU tar is required (--exclude); USS tar does not support it.
+# Comes from the zopen 'tar' dependency (TAR_HOME) or any GNU tar on PATH.
+GTAR="${TAR_HOME:+${TAR_HOME}/bin/gtar}"
+[ -x "${GTAR}" ] || GTAR="$(command -v gtar 2>/dev/null)"
+[ -x "${GTAR}" ] || for _t in "$(command -v tar 2>/dev/null)" "${TAR_HOME:+${TAR_HOME}/altbin/tar}"; do
+  [ -n "${_t}" ] && [ -x "${_t}" ] || continue
+  if "${_t}" --version 2>/dev/null | grep -q "GNU tar"; then GTAR="${_t}"; break; fi
+done
+[ -n "${GTAR}" ] || { printError "GNU tar not found (needed for --exclude)"; return 4; }
   "${GTAR}" cf "${SRC_TARBALL}" --exclude=.git --exclude=target --exclude=node_modules . || {
     printError "failed to create source tarball"; return 4
   }
@@ -186,6 +207,9 @@ cd src
 
 export PATH="$CARGO_HOME_BIN:$PATH"
 export RUSTC="$RUSTC_BIN"
+# rewrite the overlay-path placeholder in zos.patch to this user's
+# rust_overlays directory (runtime $HOME on the LoP machine)
+sed -i "s|@RUST_OVERLAYS@|${RUST_OVERLAYS:-$HOME/rust_overlays}|g" Cargo.toml */Cargo.toml 2>/dev/null || true
 
 # The z/OS source changes (async->sync rewrite, dep removals, overlays,
 # lto=false) are applied by zopen-build from patches/zos.patch.
@@ -196,7 +220,7 @@ echo "[LoP] cargo build --release skim (bin link failure is EXPECTED)"
 # skim has a build script: cargo places artifacts under
 # release/build/<crate>/<hash>/out/ instead of release/deps/
 R="$WORK_DIR/src/target/$RUST_TARGET_TRIPLE/release"
-find "$R" -name "sk.*rcgu.o" | grep -q . || { echo "[LoP] ERROR: sk bin objects missing"; tail -40 /tmp/skim_cargo.log; exit 1; }
+find "$R" -name "sk*rcgu.o" | grep -q . || { echo "[LoP] ERROR: sk bin objects missing"; tail -40 /tmp/skim_cargo.log; exit 1; }
 
 SYSROOT=$("$RUSTC_BIN" --print sysroot)
 mkdir -p "$WORK_DIR/objflat"
@@ -208,7 +232,7 @@ for lib in $(find "$R" -name "*.rlib"); do
   i=$((i+1))
 done
 # the bin crate's own codegen objects:
-find "$R" -name "sk.*rcgu.o" -exec cp {} "$WORK_DIR/objflat/" \; 2>/dev/null
+find "$R" -name "sk*rcgu.o" -exec cp {} "$WORK_DIR/objflat/" \; 2>/dev/null
 for lib in "$SYSROOT"/lib/rustlib/$RUST_TARGET_TRIPLE/lib/*.rlib; do
   case "$lib" in *.old) continue;; esac
   d="$WORK_DIR/x$i"; mkdir -p "$d"

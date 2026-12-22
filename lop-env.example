@@ -1,0 +1,19 @@
+# Copy to lop-env.local and fill in for your site (lop-env.local is
+# gitignored). All values can also come from the environment instead.
+#
+# LoP (Linux on Power) build machine running IBM's cross rustc:
+export LOP_HOST="user@lop-host.example.com"
+# IBM s390x-ibm-zos cross rustc on the LoP machine:
+export LOP_RUSTC="/path/to/rustcross/usr/local/bin/rustc"
+# Matching cargo (MUST be the rustc-matching version, not latest):
+export LOP_CARGO="/path/to/.rustup/toolchains/<ver>-powerpc64le-unknown-linux-gnu/bin/cargo"
+export LOP_CARGO_HOME_BIN="/path/to/.rustup/toolchains/<ver>-powerpc64le-unknown-linux-gnu/bin"
+# rustcross llvm tools (llvm-ar, llc) on the LoP machine:
+export LOP_LLVM_BIN="/path/to/rustcross/llvm/bin"
+# z/OS clang (must support -mzos-target=zosv2r5):
+export ZOS_CLANG="/path/to/oelcpp/bin/clang"
+export ZOS_CLANGXX="/path/to/oelcpp/bin/clang++"
+# z/OS python3 used for binary-safe transfers:
+export LOP_PYTHON="/path/to/python3"
+# (deltaport only) zopen oniguruma static lib:
+export LIBONIG_A="/path/to/zopen/oniguruma/lib/libonig.a"

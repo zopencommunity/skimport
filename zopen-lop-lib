@@ -22,14 +22,14 @@
 # ---------------------------------------------------------------------------
 # Configuration (all overridable via environment / buildenv)
 # ---------------------------------------------------------------------------
-LOP_HOST="${LOP_HOST:-Harithamma-D@fxcomp9-01.dev.fyre.ibm.com}"
+LOP_HOST="${LOP_HOST:-}"
 LOP_SSH_OPTS="${LOP_SSH_OPTS:--o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -o ConnectTimeout=15}"
 LOP_SSH="/bin/ssh ${LOP_SSH_OPTS}"
-LOP_RUSTC="${LOP_RUSTC:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/rustcross/260610/usr/local/bin/rustc}"
+LOP_RUSTC="${LOP_RUSTC:-}"
 # NOTE: the rustcross-shipped cargo binary is broken on LoP (libcrypto.so.1.1
 # missing); use the rustup-installed cargo with RUSTC pointed at the cross rustc.
 LOP_CARGO="${LOP_CARGO:-\$HOME/.cargo/bin/cargo}"
-LOP_LLVM_BIN="${LOP_LLVM_BIN:-/gsa/rtpgsa-p11/09/rustcross/v186/lop/llvm/bin}"
+LOP_LLVM_BIN="${LOP_LLVM_BIN:-}"
 LOP_LLVM_AR="${LOP_LLVM_AR:-${LOP_LLVM_BIN}/llvm-ar}"
 LOP_LLC="${LOP_LLC:-${LOP_LLVM_BIN}/llc}"
 RUST_TARGET="${RUST_TARGET:-s390x-ibm-zos}"
@@ -49,7 +49,7 @@ lop_resolve_python() {
     return 0
   fi
   for lrp_cand in \
-    /home/haritha/install_test/usr/lpp/IBM/python/v3r15/pyz/bin/python3 \
+    "${LOP_PYTHON:-}" \
     /usr/lpp/IBM/cyp/v3r12/pyz/bin/python3 \
     /usr/lpp/IBM/cyp/v3r13/pyz/bin/python3 \
     /usr/lpp/IBM/cyp/v3r14/pyz/bin/python3; do
@@ -283,7 +283,7 @@ lop_rust_retrieve() {
   lrr_tar="${ZOPEN_GTAR}"
   if [ -z "${lrr_tar}" ] && command -v gtar >/dev/null 2>&1; then lrr_tar=gtar; fi
   if [ -z "${lrr_tar}" ]; then
-    for lrr_t in /home/haritha/zopen_23may/zopen/usr/local/altbin/tar /usr/local/bin/tar; do
+    for lrr_t in "${LOP_GTAR:-}" /usr/local/bin/tar; do
       [ -x "${lrr_t}" ] && lrr_tar="${lrr_t}" && break
     done
   fi
