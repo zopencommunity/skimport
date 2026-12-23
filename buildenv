@@ -188,8 +188,7 @@ SHIMEOF
   echo "[INFO] Linking ${NOBJ} direct GOFF objects"
 
   "${ZOS_CLANGXX}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
-    -o sk objflat/*.o rust_alloc_shims.o \
-    -Wl,-x,"${ZOPEN_LOP_SUPPORT_DIR}/libunwind.x" \
+    -o sk objflat/*.o rust_alloc_shims.o \ \
     -L"${ZOSLIB_HOME}/lib" -lzoslib \
     "${ZOPEN_LOP_SUPPORT_DIR}/zos_shims.o" || {
     printError "failed to link sk"
