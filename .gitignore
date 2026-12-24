@@ -12,3 +12,9 @@ skim-*/
 
 # build-generated link shims (compiled by zopen_compile_lop_shims)
 lop-support/*.o
+
+# site-local machine configuration (NEVER commit)
+lop-env.local
+# local development scripts
+lop_build.sh
+zos_surgery.py

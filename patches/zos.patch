@@ -29,13 +29,13 @@ index 0d3672d..7d62ec4 100644
 +# libc/crossterm/tempfile come from the z/OS crate overlays on the LoP
 +# build machine (~/rust_overlays).
 +[patch.crates-io]
-+libc = { path = "/home/Harithamma-D/rust_overlays/libc-zos" }
-+crossterm = { path = "/home/Harithamma-D/rust_overlays/crossterm-zos" }
-+tempfile = { path = "/home/Harithamma-D/rust_overlays/tempfile-zos" }
-+time = { path = "/home/Harithamma-D/rust_overlays/time-zos" }
-+frizbee = { path = "/home/Harithamma-D/rust_overlays/frizbee-zos" }
-+ratatui-core = { path = "/home/Harithamma-D/rust_overlays/ratatui-core-zos" }
-+ratatui-widgets = { path = "/home/Harithamma-D/rust_overlays/ratatui-widgets-zos" }
++libc = { path = "@RUST_OVERLAYS@/libc-zos" }
++crossterm = { path = "@RUST_OVERLAYS@/crossterm-zos" }
++tempfile = { path = "@RUST_OVERLAYS@/tempfile-zos" }
++time = { path = "@RUST_OVERLAYS@/time-zos" }
++frizbee = { path = "@RUST_OVERLAYS@/frizbee-zos" }
++ratatui-core = { path = "@RUST_OVERLAYS@/ratatui-core-zos" }
++ratatui-widgets = { path = "@RUST_OVERLAYS@/ratatui-widgets-zos" }
  
  # Kept for compatibility
  [profile.dist]
