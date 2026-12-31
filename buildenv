@@ -1,5 +1,5 @@
 # bump: skim-version /SKIM_VERSION="(.*)"/ https://github.com/lotabout/skim.git|semver:*
-SKIM_VERSION="5.9.0"
+SKIM_VERSION="6.0.1"
 
 ###
 ### Build control file for the skim port
